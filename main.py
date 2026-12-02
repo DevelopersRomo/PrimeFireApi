@@ -153,6 +153,12 @@ async def lifespan(app: FastAPI):
 
         license_digest_task = asyncio.create_task(run_license_expiry_digest_loop())
 
+    post_mentions_task = None
+    if is_scheduler_worker and not _os.environ.get("PYTEST_RUNNING"):
+        from core.home_post_mentions_scheduler import run_post_mentions_loop
+
+        post_mentions_task = asyncio.create_task(run_post_mentions_loop())
+
     # Official US/MX/DO/PR holidays for this year and next (insert-only), solo en el scheduler worker
     holidays_task = None
     # Never under pytest: the lifespan there still points at the real database from .env.
@@ -188,6 +194,11 @@ async def lifespan(app: FastAPI):
             license_digest_task.cancel()
             with suppress(asyncio.CancelledError):
                 await license_digest_task
+
+        if post_mentions_task and not post_mentions_task.done():
+            post_mentions_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await post_mentions_task
 
         if holidays_task and not holidays_task.done():
             holidays_task.cancel()

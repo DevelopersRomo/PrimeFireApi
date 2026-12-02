@@ -6,22 +6,41 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
-from sqlalchemy import func
+from sqlalchemy import case, func, or_
 from sqlmodel import Session, select
 
 from api.dependencies import (
     get_current_employee,
     get_current_employee_with_permissions,
+    get_request_app_url,
+    require_any_module_permission,
     require_module_permission,
 )
-from bd.dependencies import get_db
+from bd.dependencies import get_db, get_db_route
 from core.datetime_utils import utcnow
 from core.file_storage import MIB, attachment_response, confine_to, detect_content_type, read_upload
 from models.employees import Employees
-from models.home_posts import HomePost
-from schemas.home_posts import HomePostRead, HomePostWrite, PostStatus, PostType
+from models.home_posts import HomePost, HomePostReaction
+from schemas.home_posts import (
+    HomePostFeedRead,
+    HomePostMentionCandidate,
+    HomePostReactionRead,
+    HomePostReactionSummary,
+    HomePostReactionWrite,
+    HomePostRead,
+    HomePostWrite,
+    PostStatus,
+    PostType,
+    ReactionType,
+)
 from schemas.pagination import PaginatedResponse
-from services.home_posts import post_status, status_filter
+from services.home_posts import (
+    feed_filters,
+    mentionable_employee_filters,
+    post_status,
+    status_filter,
+    sync_post_mentions,
+)
 
 load_dotenv()
 
@@ -40,10 +59,10 @@ MAX_COVER_BYTES = 5 * MIB
 COVER_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 
 
-def _author_name(author: Employees | None) -> str | None:
+def _author_name(author: Employees | None, fallback: str | None = None) -> str | None:
     if author is None:
         return None
-    return author.display_name or " ".join(filter(None, [author.first_name, author.last_name])) or author.email
+    return author.display_name or " ".join(filter(None, [author.first_name, author.last_name])) or fallback or author.email
 
 
 def _to_read(post: HomePost, author: Employees | None) -> HomePostRead:
@@ -97,7 +116,10 @@ def _remove_cover_file(post: HomePost) -> None:
 
 
 def _apply_payload(post: HomePost, payload: HomePostWrite) -> None:
-    for field, value in payload.model_dump().items():
+    values = payload.model_dump()
+    if "notify_mentions_by_email" not in payload.model_fields_set:
+        values.pop("notify_mentions_by_email")
+    for field, value in values.items():
         setattr(post, field, value)
     post.updated_at = utcnow()
 
@@ -111,20 +133,125 @@ def _paginate(db: Session, filters: list, order_by: tuple, skip: int, limit: int
     )
 
 
+def _reaction_summaries(db: Session, post_ids: list[int], employee_id: int) -> dict[int, HomePostReactionSummary]:
+    summaries = {post_id: HomePostReactionSummary(counts={}) for post_id in post_ids}
+    if summaries:
+        reaction = HomePostReaction
+        rows = db.exec(
+            select(
+                reaction.post_id,
+                reaction.reaction,
+                func.count(),
+                func.max(case((reaction.employee_id == employee_id, 1), else_=0)),
+            )
+            .where(reaction.post_id.in_(post_ids))
+            .group_by(reaction.post_id, reaction.reaction)
+        )
+        for post_id, kind, count, mine in rows:
+            summaries[post_id].counts[kind] = count
+            if mine:
+                summaries[post_id].my_reaction = kind
+    return summaries
+
+
+def _require_feed_post(db: Session, post_id: int) -> None:
+    if db.exec(select(HomePost.post_id).where(HomePost.post_id == post_id, *feed_filters(utcnow()))).one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+
 # Declared before /home-posts/{post_id} so "feed" is never parsed as an id.
-@router.get("/home-posts/feed", response_model=PaginatedResponse[HomePostRead])
+@router.get("/home-posts/feed", response_model=PaginatedResponse[HomePostFeedRead])
 def get_feed(
     skip: int = Query(0, ge=0),
     limit: int = Query(10, ge=1, le=100),
     post_type: PostType | None = None,
     db: Session = Depends(get_db),
-    _employee=Depends(get_current_employee),
+    employee: Employees = Depends(get_current_employee),
 ):
-    filters = [HomePost.is_active, status_filter("published", utcnow())]
+    filters = feed_filters(utcnow())
     if post_type:
         filters.append(HomePost.post_type == post_type)
     order_by = (HomePost.is_pinned.desc(), HomePost.published_at.desc(), HomePost.post_id.desc())
-    return _paginate(db, filters, order_by, skip, limit)
+    page = _paginate(db, filters, order_by, skip, limit)
+    summaries = _reaction_summaries(db, [post.post_id for post in page.items], employee.employee_id)
+    return PaginatedResponse[HomePostFeedRead](
+        **page.model_dump(exclude={"items"}),
+        items=[HomePostFeedRead(**post.model_dump(), reactions=summaries[post.post_id]) for post in page.items],
+    )
+
+
+@router.get("/home-posts/feed/{post_id}", response_model=HomePostFeedRead)
+def get_feed_post(
+    post_id: int,
+    db: Session = Depends(get_db),
+    employee: Employees = Depends(get_current_employee),
+):
+    row = db.exec(_select_with_author().where(HomePost.post_id == post_id, *feed_filters(utcnow()))).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+    summary = _reaction_summaries(db, [post_id], employee.employee_id)[post_id]
+    return HomePostFeedRead(**_to_read(*row).model_dump(), reactions=summary)
+
+
+@router.get("/home-posts/feed/{post_id}/reactions", response_model=PaginatedResponse[HomePostReactionRead])
+def list_reactions(
+    post_id: int,
+    reaction: ReactionType | None = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _employee: Employees = Depends(get_current_employee),
+):
+    _require_feed_post(db, post_id)
+    filters = [HomePostReaction.post_id == post_id]
+    if reaction:
+        filters.append(HomePostReaction.reaction == reaction)
+    rows = db.exec(
+        select(HomePostReaction, Employees)
+        .join(Employees, Employees.employee_id == HomePostReaction.employee_id)
+        .where(*filters)
+        .order_by(HomePostReaction.employee_id)
+        .offset(skip)
+        .limit(limit)
+    ).all()
+    items = [
+        HomePostReactionRead(
+            employee_id=person.employee_id,
+            name=_author_name(person, fallback="Employee"),
+            title=person.title,
+            reaction=entry.reaction,
+        )
+        for entry, person in rows
+    ]
+    total = db.exec(select(func.count()).select_from(HomePostReaction).where(*filters)).one()
+    return PaginatedResponse[HomePostReactionRead](
+        items=items, total=total, skip=skip, limit=limit, has_more=skip + len(items) < total
+    )
+
+
+@router.put("/home-posts/feed/{post_id}/reactions/me", response_model=HomePostReactionSummary)
+def set_my_reaction(
+    post_id: int,
+    payload: HomePostReactionWrite,
+    db: Session = Depends(get_db),
+    employee: Employees = Depends(get_current_employee),
+):
+    _require_feed_post(db, post_id)
+    entry = db.exec(
+        select(HomePostReaction)
+        .where(HomePostReaction.post_id == post_id, HomePostReaction.employee_id == employee.employee_id)
+        # Lock the key even when it is absent, so concurrent requests cannot both insert it.
+        .with_hint(HomePostReaction, "WITH (UPDLOCK, HOLDLOCK)", dialect_name="mssql")
+    ).one_or_none()
+    if entry is None and payload.reaction is not None:
+        db.add(HomePostReaction(post_id=post_id, employee_id=employee.employee_id, reaction=payload.reaction))
+    elif entry is not None:
+        if payload.reaction is None:
+            db.delete(entry)
+        else:
+            entry.reaction = payload.reaction
+    db.commit()
+    return _reaction_summaries(db, [post_id], employee.employee_id)[post_id]
 
 
 @router.get("/home-posts", response_model=list[HomePostRead] | PaginatedResponse[HomePostRead])
@@ -154,6 +281,29 @@ def list_posts(
     return page if with_meta else page.items
 
 
+@router.get("/home-posts/mention-candidates", response_model=list[HomePostMentionCandidate])
+def get_mention_candidates(
+    search: str = Query("", max_length=80),
+    db: Session = Depends(get_db),
+    db_route: str = Depends(get_db_route),
+    _perm=Depends(require_any_module_permission(("home_posts", "can_create"), ("home_posts", "can_edit"))),
+):
+    filters = mentionable_employee_filters(db_route)
+    term = search.strip().lower()
+    if term:
+        full_name = func.coalesce(Employees.first_name, "") + " " + func.coalesce(Employees.last_name, "")
+        filters.append(or_(
+            func.lower(Employees.display_name).contains(term, autoescape=True),
+            func.lower(full_name).contains(term, autoescape=True),
+            func.lower(Employees.email).contains(term, autoescape=True),
+        ))
+    employees = db.exec(select(Employees).where(*filters).order_by(Employees.display_name, Employees.employee_id).limit(10))
+    return [
+        HomePostMentionCandidate(employee_id=employee.employee_id, name=_author_name(employee), title=employee.title)
+        for employee in employees
+    ]
+
+
 @router.get("/home-posts/{post_id}", response_model=HomePostRead)
 def get_post(
     post_id: int,
@@ -169,10 +319,14 @@ def create_post(
     db: Session = Depends(get_db),
     _perm=Depends(require_module_permission("home_posts", "can_create")),
     current_employee: Employees = Depends(get_current_employee),
+    db_route: str = Depends(get_db_route),
+    app_url: str = Depends(get_request_app_url),
 ):
     post = HomePost(title="", post_type="", body_html="", created_by=current_employee.employee_id)
     _apply_payload(post, payload)
     db.add(post)
+    db.flush()
+    sync_post_mentions(db, post, current_employee.employee_id, db_route, app_url)
     db.commit()
     db.refresh(post)
     return _read_post(db, post)
@@ -184,10 +338,19 @@ def update_post(
     payload: HomePostWrite,
     db: Session = Depends(get_db),
     _perm=Depends(require_module_permission("home_posts", "can_edit")),
+    current_employee: Employees = Depends(get_current_employee),
+    db_route: str = Depends(get_db_route),
+    app_url: str = Depends(get_request_app_url),
 ):
-    post = _get_active_or_404(db, post_id)
+    post = db.exec(
+        select(HomePost)
+        .where(HomePost.post_id == post_id, HomePost.is_active)
+        .with_hint(HomePost, "WITH (UPDLOCK, HOLDLOCK)", dialect_name="mssql")
+    ).one_or_none()
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
     _apply_payload(post, payload)
-    db.add(post)
+    sync_post_mentions(db, post, current_employee.employee_id, db_route, app_url)
     db.commit()
     db.refresh(post)
     return _read_post(db, post)

@@ -7,6 +7,7 @@ from services.home_posts import sanitize_body_html
 
 PostType = Literal["news", "event"]
 PostStatus = Literal["draft", "scheduled", "published", "expired"]
+ReactionType = Literal["like", "clap", "love", "angry"]
 
 
 class HomePostWrite(BaseModel):
@@ -16,6 +17,7 @@ class HomePostWrite(BaseModel):
     event_at: datetime | None = None
     location: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
     is_pinned: bool = False
+    notify_mentions_by_email: bool = True
     published_at: datetime | None = None
     expires_at: datetime | None = None
 
@@ -56,6 +58,7 @@ class HomePostRead(BaseModel):
     event_at: datetime | None
     location: str | None
     is_pinned: bool
+    notify_mentions_by_email: bool
     published_at: datetime | None
     expires_at: datetime | None
     created_by: int | None
@@ -69,3 +72,29 @@ class HomePostRead(BaseModel):
     def serialize_utc(self, value: datetime | None) -> str | None:
         # Stored naive UTC; the trailing Z lets clients parse it as UTC.
         return None if value is None else f"{value.replace(tzinfo=None).isoformat()}Z"
+
+
+class HomePostReactionWrite(BaseModel):
+    reaction: ReactionType | None
+
+
+class HomePostReactionSummary(BaseModel):
+    counts: dict[ReactionType, int]
+    my_reaction: ReactionType | None = None
+
+
+class HomePostFeedRead(HomePostRead):
+    reactions: HomePostReactionSummary
+
+
+class HomePostReactionRead(BaseModel):
+    employee_id: int
+    name: str
+    title: str | None
+    reaction: ReactionType
+
+
+class HomePostMentionCandidate(BaseModel):
+    employee_id: int
+    name: str
+    title: str | None

@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 
 import pytest
@@ -10,12 +10,15 @@ import api.home_posts as home_posts_api
 from api.dependencies import (
     get_current_employee,
     get_current_employee_with_permissions,
+    get_request_app_url,
     require_authentication,
 )
+from bd.dependencies import get_db_route
+from core import home_post_mentions_scheduler as mention_scheduler
 from core.datetime_utils import utcnow
 from main import app
-from models.employees import Employees
-from models.home_posts import HomePost
+from models.employees import EmployeeM365Archive, Employees
+from models.home_posts import HomePost, HomePostMention
 
 BASE = "/api/v1/home-posts"
 ALL_ACTIONS = ("can_view", "can_create", "can_edit", "can_delete")
@@ -118,7 +121,167 @@ def test_feed_paginates_and_filters_by_type(act_as, client: TestClient, db_sessi
     assert [item["title"] for item in events["items"]] == ["Party"]
 
 
+def test_feed_age_cutoffs_also_apply_to_shared_links(monkeypatch, act_as, client, db_session, author):
+    now = datetime(2026, 5, 31, 12, tzinfo=UTC).replace(tzinfo=None)
+    pinned_at = now.replace(month=2, day=28)
+    monkeypatch.setattr(home_posts_api, "utcnow", lambda: now)
+    recent = _post(db_session, "Recent", published_at=now - timedelta(days=30))
+    older = _post(db_session, "Older", published_at=now - timedelta(days=30, seconds=1))
+    pinned = _post(db_session, "Pinned", published_at=pinned_at, is_pinned=True)
+    stale = _post(db_session, "Stale", published_at=pinned_at - timedelta(seconds=1), is_pinned=True)
+    act_as(author, "can_view")
+
+    page = client.get(f"{BASE}/feed", params={"limit": 1}).json()
+    assert page["total"] == 2
+    assert page["items"][0]["post_id"] == pinned.post_id
+    assert page["has_more"] is True
+    for visible in (recent, pinned):
+        assert client.get(f"{BASE}/feed/{visible.post_id}").status_code == 200
+    for hidden in (older, stale):
+        assert client.get(f"{BASE}/feed/{hidden.post_id}").status_code == 404
+        assert client.get(f"{BASE}/{hidden.post_id}").status_code == 200
+
+
+def test_feed_reactions_are_per_employee_and_filterable(act_as, client, db_session, author):
+    post = _post(db_session, "Team news")
+    hidden = _post(db_session, "Draft", published_at=None)
+    colleague = Employees(email="grace@example.com", display_name="Grace Hopper", title="Technical Lead")
+    db_session.add(colleague)
+    db_session.commit()
+    path = f"{BASE}/feed/{post.post_id}/reactions"
+
+    act_as(author)
+    assert client.put(f"{path}/me", json={"reaction": "unknown"}).status_code == 422
+    assert client.put(f"{path}/me", json={"reaction": "like"}).json() == {
+        "counts": {"like": 1}, "my_reaction": "like",
+    }
+    for _ in range(2):
+        assert client.put(f"{path}/me", json={"reaction": "clap"}).json() == {
+            "counts": {"clap": 1}, "my_reaction": "clap",
+        }
+
+    act_as(colleague)
+    assert client.put(f"{path}/me", json={"reaction": "love"}).json() == {
+        "counts": {"clap": 1, "love": 1}, "my_reaction": "love",
+    }
+    assert client.put(f"{path}/me", json={"reaction": "angry"}).json() == {
+        "counts": {"clap": 1, "angry": 1}, "my_reaction": "angry",
+    }
+    rows = client.get(path, params={"reaction": "angry"}).json()
+    assert rows["total"] == 1
+    assert rows["items"] == [{
+        "employee_id": colleague.employee_id, "name": "Grace Hopper", "title": "Technical Lead", "reaction": "angry",
+    }]
+    assert client.get(path, params={"limit": 1}).json()["has_more"]
+    assert client.get(f"{BASE}/feed/{hidden.post_id}/reactions").status_code == 404
+    assert client.put(f"{BASE}/feed/{hidden.post_id}/reactions/me", json={"reaction": "like"}).status_code == 404
+
+    act_as(author)
+    assert client.get(f"{BASE}/feed").json()["items"][0]["reactions"] == {
+        "counts": {"clap": 1, "angry": 1}, "my_reaction": "clap",
+    }
+    assert client.put(f"{path}/me", json={"reaction": None}).json() == {
+        "counts": {"angry": 1}, "my_reaction": None,
+    }
+    assert client.get(f"{BASE}/feed/{post.post_id}").json()["reactions"]["counts"] == {"angry": 1}
+
+
 # --- sanitization and validation -------------------------------------------
+
+
+def test_mention_search_requires_edit_or_create_and_excludes_archived(monkeypatch, act_as, client, db_session, author):
+    active = Employees(email="juanito@example.com", display_name="Juan Rivera")
+    archived = Employees(email="old-juanito@example.com", display_name="Juan López")
+    db_session.add_all([active, archived])
+    db_session.commit()
+    db_session.add(EmployeeM365Archive(employee_id=archived.employee_id))
+    db_session.commit()
+    monkeypatch.setitem(app.dependency_overrides, get_db_route, lambda: "primefire")
+
+    path = f"{BASE}/mention-candidates"
+    act_as(author, "can_view")
+    assert client.get(path, params={"search": "juanito"}).status_code == 403
+    act_as(author, "can_edit")
+    assert client.get(path, params={"search": "JUANITO"}).json() == [
+        {"employee_id": active.employee_id, "name": "Juan Rivera", "title": None}
+    ]
+
+
+def test_mention_email_waits_for_publish_retries_and_deduplicates(monkeypatch, act_as, client, db_session, author):
+    colleague = Employees(email="juan@example.com", display_name="Juan Rivera")
+    db_session.add(colleague)
+    db_session.commit()
+    due = utcnow() + timedelta(hours=1)
+    tag = f'<span class="post-mention" data-employee-id="{colleague.employee_id}">@Juan Rivera</span>'
+    body = f"<p>{tag} and {tag}</p>"
+    monkeypatch.setitem(app.dependency_overrides, get_request_app_url, lambda: "https://tenant.example.com")
+
+    emails = []
+
+    async def send_email(**kwargs):
+        emails.append(kwargs)
+        return len(emails) > 1, None, None
+
+    monkeypatch.setattr(mention_scheduler, "send_outlook_email", send_email)
+    act_as(author, *ALL_ACTIONS)
+    draft = client.post(BASE, json=_payload(body_html=body))
+    assert draft.status_code == 201
+    assert draft.json()["notify_mentions_by_email"] is True
+    assert tag in draft.json()["body_html"]
+    post_id = draft.json()["post_id"]
+    path = f"{BASE}/{post_id}"
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", due, "default") == 0
+    scheduled = _payload(title="Operations <update>", body_html=body, published_at=due.isoformat())
+    assert client.put(path, json=scheduled).status_code == 200
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", due - timedelta(seconds=1), "default") == 0
+    assert emails == []
+
+    assert client.put(path, json={**scheduled, "body_html": "<p>Mention removed</p>"}).status_code == 200
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", due, "default") == 0
+    assert client.put(path, json=scheduled).status_code == 200
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", due, "default") == 0
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", due, "default") == 0
+    later = due + mention_scheduler.RETRY_DELAY
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", later, "default") == 1
+    assert len(emails) == 2
+    assert emails[-1]["to_emails"] == [colleague.email]
+    assert "Ada Lovelace" in emails[-1]["body"]
+    assert "Operations &lt;update&gt;" in emails[-1]["body"]
+    assert f'https://tenant.example.com/dashboard?post={post_id}' in emails[-1]["body"]
+    assert "View post" in emails[-1]["body"]
+
+    assert client.put(path, json={**scheduled, "body_html": "<p>Updated</p>"}).status_code == 200
+    assert client.put(path, json=scheduled).status_code == 200
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", later + timedelta(hours=1), "default") == 0
+    assert db_session.get(HomePostMention, (post_id, colleague.employee_id)).sent_at is not None
+
+
+def test_post_can_keep_mentions_without_sending_email(monkeypatch, act_as, client, db_session, author):
+    employee_id = author.employee_id
+    tag = f'<span class="post-mention" data-employee-id="{employee_id}">@Ada Lovelace</span>'
+    body = f"<p>{tag}</p>"
+    emails = []
+
+    async def send_email(**kwargs):
+        emails.append(kwargs)
+        return True, None, None
+
+    monkeypatch.setattr(mention_scheduler, "send_outlook_email", send_email)
+    act_as(author, *ALL_ACTIONS)
+    draft = client.post(BASE, json=_payload(body_html=body, notify_mentions_by_email=False))
+    assert draft.status_code == 201
+    assert draft.json()["notify_mentions_by_email"] is False
+
+    post_id = draft.json()["post_id"]
+    schedule = utcnow() + timedelta(hours=1)
+    # A client that omits the preference when updating keeps the stored opt-out.
+    scheduled = client.put(f"{BASE}/{post_id}", json=_payload(body_html=body, published_at=schedule.isoformat()))
+    assert scheduled.status_code == 200
+    assert scheduled.json()["notify_mentions_by_email"] is False
+    assert tag in scheduled.json()["body_html"]
+    assert db_session.get(HomePostMention, (post_id, employee_id)).is_current
+    assert mention_scheduler.deliver_post_mentions(db_session, "main", schedule, "default") == 0
+    assert emails == []
 
 
 def test_create_sanitizes_body_html(act_as, client: TestClient, author):

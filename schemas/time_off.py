@@ -1,7 +1,7 @@
 import re
 from datetime import date, time
 
-from pydantic import field_validator
+from pydantic import EmailStr, field_validator
 from sqlmodel import SQLModel
 
 from models.time_off import AbsenceTypeEnum, RequestStatusEnum, TimeUnitEnum
@@ -212,3 +212,26 @@ class TimeOffSettingsRead(SQLModel):
 
 class TimeOffSettingsUpdate(SQLModel):
     allow_weekends: bool
+
+
+class NotificationRecipientRead(SQLModel):
+    recipient_id: int
+    email: str
+    country_id: int | None = None
+    country_name: str | None = None
+    on_submitted: bool
+    on_approved: bool
+    on_rejected: bool
+
+    class Config:
+        from_attributes = True
+
+
+class NotificationRecipientWrite(SQLModel):
+    """Create/update payload; country_id None means every country."""
+
+    email: EmailStr
+    country_id: int | None = None
+    on_submitted: bool = True
+    on_approved: bool = True
+    on_rejected: bool = True

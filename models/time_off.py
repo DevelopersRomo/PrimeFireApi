@@ -102,3 +102,19 @@ class TimeOffSettings(SQLModel, table=True):
     allow_weekends: bool = Field(default=False)
     created_at: str = Field(nullable=False, max_length=19)
     updated_at: str = Field(nullable=False, max_length=19)
+
+
+class TimeOffNotificationRecipient(SQLModel, table=True):
+    """Someone copied on time off emails, besides the manager and the requester."""
+
+    __tablename__ = "time_off_notification_recipients"
+    __table_args__ = (UniqueConstraint("country_id", "email"), {"schema": "dbo"})
+
+    recipient_id: int | None = Field(default=None, primary_key=True)
+    # Country of the employee the request belongs to; NULL = every country.
+    country_id: int | None = Field(default=None, foreign_key="dbo.countries.country_id", index=True)
+    email: str = Field(nullable=False, max_length=255)
+    # Which emails this recipient is copied on.
+    on_submitted: bool = Field(default=True)
+    on_approved: bool = Field(default=True)
+    on_rejected: bool = Field(default=True)

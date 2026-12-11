@@ -741,6 +741,7 @@ async def notify_time_off_approved(
     review_notes: str | None = None,
     action_url: str | None = None,
     tenant_key: str | None = None,
+    cc_email: str | None = None,
 ) -> NotificationResponse:
     """Helper function to send time off approved notification."""
     notification_data = TimeOffNotificationData(
@@ -763,6 +764,7 @@ async def notify_time_off_approved(
         notification_data=notification_data,
         action_type="approved",
         to_email=employee_email,
+        cc_email=cc_email,
         tenant_key=tenant_key,
     )
 
@@ -783,6 +785,7 @@ async def notify_time_off_rejected(
     review_notes: str | None = None,
     action_url: str | None = None,
     tenant_key: str | None = None,
+    cc_email: str | None = None,
 ) -> NotificationResponse:
     """Helper function to send time off rejected notification."""
     notification_data = TimeOffNotificationData(
@@ -805,6 +808,7 @@ async def notify_time_off_rejected(
         notification_data=notification_data,
         action_type="rejected",
         to_email=employee_email,
+        cc_email=cc_email,
         tenant_key=tenant_key,
     )
 

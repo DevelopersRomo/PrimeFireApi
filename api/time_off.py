@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func
-from sqlmodel import Session, select
+from sqlmodel import Session, or_, select
 
 from api.dependencies import (
     get_current_employee,
@@ -17,6 +17,7 @@ from api.dependencies import (
 from bd.dependencies import get_db
 from core.config import settings
 from core.spreadsheet import neutralize_formula
+from helpers.string_helpers import parse_email_list
 from models.countries import Countries
 from models.employees import Employees
 from models.time_off import (
@@ -25,6 +26,7 @@ from models.time_off import (
     Holiday,
     RequestStatusEnum,
     TimeOffBalance,
+    TimeOffNotificationRecipient,
     TimeOffRequest,
     TimeOffSettings,
     TimeUnitEnum,
@@ -37,6 +39,8 @@ from schemas.time_off import (
     DepartmentRead,
     HolidayRead,
     HolidayWrite,
+    NotificationRecipientRead,
+    NotificationRecipientWrite,
     ReportSummary,
     RequestReview,
     StatusSummary,
@@ -295,6 +299,31 @@ def _has_timeoff_admin_actions(user_permissions: dict) -> bool:
     return False
 
 
+def _require_timeoff_admin(user_permissions: dict = Depends(get_current_employee_with_permissions)) -> None:
+    if not _has_timeoff_admin_actions(user_permissions):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can manage time off notification recipients"
+        )
+
+
+def _notification_cc(db: Session, employee_id: int, action_type: str, base_cc: str | None = None) -> str | None:
+    """CC list for a time off email: base_cc plus the recipients configured for the employee's country.
+
+    action_type is "submitted", "approved" or "rejected". Recipients with no country apply to every employee.
+    """
+    country_filter = TimeOffNotificationRecipient.country_id.is_(None)
+    country_id = employee_country_id(db, employee_id)
+    if country_id is not None:
+        country_filter = or_(country_filter, TimeOffNotificationRecipient.country_id == country_id)
+    configured = db.exec(
+        select(TimeOffNotificationRecipient.email)
+        .where(getattr(TimeOffNotificationRecipient, f"on_{action_type}") == True, country_filter)  # noqa: E712
+        .order_by(TimeOffNotificationRecipient.email)
+    ).all()
+    emails = dict.fromkeys([*parse_email_list(base_cc or ""), *configured])
+    return ";".join(emails) or None
+
+
 def _get_direct_report_ids(db: Session, manager_employee_id: int) -> set[int]:
     rows = db.exec(select(Employees.employee_id).where(Employees.manager_employee_id == manager_employee_id)).all()
     return {employee_id for employee_id in rows if employee_id is not None}
@@ -541,7 +570,7 @@ def create_request(
         end_date=payload.end_date.strftime("%Y-%m-%d"),
         total_days=_quantize(total_days),
         to_email=recipient_email,
-        cc_email=support_cc_email,
+        cc_email=_notification_cc(db, employee_id, "submitted", support_cc_email),
         reason=payload.reason,
         tenant_key=tenant_key,
         # action_url=f"https://primefireapp.azurewebsites.net/time-off/requests/{time_off_request.request_id}"
@@ -722,7 +751,7 @@ def update_request(
             end_date=request.end_date,
             total_days=request.total_days,
             to_email=recipient_email,
-            cc_email=support_cc_email,
+            cc_email=_notification_cc(db, request.employee_id, "submitted", support_cc_email),
             reason=request.reason,
             tenant_key=tenant_key,
         )
@@ -779,6 +808,7 @@ def approve_request(
             employee_id=requester.employee_id,
             employee_name=requester.display_name,
             employee_email=requester.email,
+            cc_email=_notification_cc(db, requester.employee_id, "approved"),
             absence_type=request.absence_type,
             start_date=request.start_date,
             end_date=request.end_date,
@@ -841,6 +871,7 @@ def reject_request(
             employee_id=requester.employee_id,
             employee_name=requester.display_name,
             employee_email=requester.email,
+            cc_email=_notification_cc(db, requester.employee_id, "rejected"),
             absence_type=request.absence_type,
             start_date=request.start_date,
             end_date=request.end_date,
@@ -1258,3 +1289,84 @@ def update_settings(
     db.commit()
     db.refresh(settings_row)
     return settings_row
+
+
+def _recipient_select():
+    return select(TimeOffNotificationRecipient, Countries.name).outerjoin(
+        Countries, Countries.country_id == TimeOffNotificationRecipient.country_id
+    )
+
+
+def _to_recipient_reads(rows) -> list[NotificationRecipientRead]:
+    return [
+        NotificationRecipientRead.model_validate(recipient, update={"country_name": country_name})
+        for recipient, country_name in rows
+    ]
+
+
+def _get_recipient_or_404(db: Session, recipient_id: int) -> TimeOffNotificationRecipient:
+    recipient = db.get(TimeOffNotificationRecipient, recipient_id)
+    if not recipient:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipient not found")
+    return recipient
+
+
+def _save_recipient(
+    db: Session, recipient: TimeOffNotificationRecipient, payload: NotificationRecipientWrite
+) -> NotificationRecipientRead:
+    if payload.country_id is not None and not db.get(Countries, payload.country_id):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Country not found")
+    email = payload.email.lower()
+    duplicate = db.exec(
+        select(TimeOffNotificationRecipient.recipient_id).where(
+            TimeOffNotificationRecipient.email == email,
+            TimeOffNotificationRecipient.country_id == payload.country_id,
+            TimeOffNotificationRecipient.recipient_id != recipient.recipient_id,
+        )
+    ).first()
+    if duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This email is already a recipient for this country",
+        )
+    recipient.email = email
+    recipient.country_id = payload.country_id
+    recipient.on_submitted = payload.on_submitted
+    recipient.on_approved = payload.on_approved
+    recipient.on_rejected = payload.on_rejected
+    db.add(recipient)
+    db.commit()
+    rows = db.exec(_recipient_select().where(TimeOffNotificationRecipient.recipient_id == recipient.recipient_id)).all()
+    return _to_recipient_reads(rows)[0]
+
+
+@router.get("/notification-recipients", response_model=list[NotificationRecipientRead])
+def list_notification_recipients(db: Session = Depends(get_db), _admin=Depends(_require_timeoff_admin)):
+    query = _recipient_select().order_by(Countries.name, TimeOffNotificationRecipient.email)
+    return _to_recipient_reads(db.exec(query).all())
+
+
+@router.post("/notification-recipients", response_model=NotificationRecipientRead, status_code=status.HTTP_201_CREATED)
+def create_notification_recipient(
+    payload: NotificationRecipientWrite, db: Session = Depends(get_db), _admin=Depends(_require_timeoff_admin)
+):
+    return _save_recipient(db, TimeOffNotificationRecipient(email=""), payload)
+
+
+@router.put("/notification-recipients/{recipient_id}", response_model=NotificationRecipientRead)
+def update_notification_recipient(
+    recipient_id: int,
+    payload: NotificationRecipientWrite,
+    db: Session = Depends(get_db),
+    _admin=Depends(_require_timeoff_admin),
+):
+    return _save_recipient(db, _get_recipient_or_404(db, recipient_id), payload)
+
+
+@router.delete("/notification-recipients/{recipient_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_notification_recipient(
+    recipient_id: int, db: Session = Depends(get_db), _admin=Depends(_require_timeoff_admin)
+):
+    db.delete(_get_recipient_or_404(db, recipient_id))
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

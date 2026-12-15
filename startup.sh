@@ -132,6 +132,47 @@ ensure_tesseract_binary() {
   fi
 }
 
+check_clamav() {
+  command -v clamd >/dev/null 2>&1 && command -v clamdscan >/dev/null 2>&1 \
+    && command -v freshclam >/dev/null 2>&1
+}
+
+ensure_onboarding_files() {
+  # Onboarding uploads need a private folder and a malware scanner; without
+  # either, every upload is refused with 503 (fail closed), never stored unscanned.
+  if [[ "$(uname -s)" != "Linux" ]] || [ "${ONBOARDING_FILES_ENABLED:-}" != "1" ]; then
+    return
+  fi
+
+  mkdir -p "${UPLOAD_DIR:-uploads}/onboarding"
+
+  if [ "${ONBOARDING_MALWARE_SCAN:-1}" = "0" ]; then
+    echo "WARNING: ONBOARDING_MALWARE_SCAN=0, onboarding uploads are stored unscanned." >&2
+    return
+  fi
+
+  if ! check_clamav; then
+    echo "Installing ClamAV for onboarding uploads..."
+    export DEBIAN_FRONTEND=noninteractive
+    if ! { apt-get update && apt-get install -y --no-install-recommends clamav clamav-daemon clamdscan; }; then
+      echo "WARNING: ClamAV install failed; onboarding uploads will answer 503." >&2
+      return
+    fi
+    rm -rf /var/lib/apt/lists/*
+  fi
+
+  mkdir -p /run/clamav
+  chown clamav:clamav /run/clamav
+  # Signatures (~200 MB) download in the background so the API boots within the
+  # platform start timeout. Until clamd is up, uploads answer 503 (fail closed).
+  # freshclam -d then refreshes them and tells clamd to reload.
+  (
+    freshclam --quiet || echo "WARNING: freshclam failed; clamd may start without signatures." >&2
+    clamd || echo "WARNING: clamd did not start; onboarding uploads will answer 503." >&2
+    freshclam -d --quiet || echo "WARNING: freshclam daemon did not start; signatures will not refresh." >&2
+  ) &
+}
+
 ensure_python_dependencies() {
   # Oryx normally builds the virtualenv at deploy time and points PYTHONPATH at
   # it. When that does not happen the app cannot boot at all, so build the
@@ -175,6 +216,7 @@ ensure_python_dependencies() {
 
 ensure_weasyprint_native_libs
 ensure_tesseract_binary
+ensure_onboarding_files
 ensure_python_dependencies
 
 exec python -m uvicorn main:app \

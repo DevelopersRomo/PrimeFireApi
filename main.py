@@ -41,6 +41,10 @@ from api.jobs import router as jobs_router
 from api.licenses import router as licenses_router
 from api.modules import router as modules_router
 from api.notifications import router as notifications_router
+from api.onboarding import router as onboarding_router
+from api.onboarding_catalog import router as onboarding_catalog_router
+from api.onboarding_documents import router as onboarding_documents_router
+from api.onboarding_requirements import router as onboarding_requirements_router
 from api.permissions import router as permissions_router
 from api.product_attachments import router as product_attachments_router
 from api.product_bulk_imports import router as product_bulk_imports_router
@@ -153,6 +157,13 @@ async def lifespan(app: FastAPI):
 
         license_digest_task = asyncio.create_task(run_license_expiry_digest_loop())
 
+    # Onboarding credentials expiring in 30 / 7 days (email), solo en el scheduler worker
+    onboarding_expiry_task = None
+    if is_scheduler_worker and not _os.environ.get("PYTEST_RUNNING"):
+        from core.onboarding_expiry_scheduler import run_onboarding_expiry_alert_loop
+
+        onboarding_expiry_task = asyncio.create_task(run_onboarding_expiry_alert_loop())
+
     post_mentions_task = None
     if is_scheduler_worker and not _os.environ.get("PYTEST_RUNNING"):
         from core.home_post_mentions_scheduler import run_post_mentions_loop
@@ -194,6 +205,11 @@ async def lifespan(app: FastAPI):
             license_digest_task.cancel()
             with suppress(asyncio.CancelledError):
                 await license_digest_task
+
+        if onboarding_expiry_task and not onboarding_expiry_task.done():
+            onboarding_expiry_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await onboarding_expiry_task
 
         if post_mentions_task and not post_mentions_task.done():
             post_mentions_task.cancel()
@@ -359,6 +375,10 @@ app.add_middleware(OpenCORSMiddleware)
 # Routers
 app.include_router(licenses_router, prefix="/licenses", tags=["licenses"])
 app.include_router(employees_router, prefix="/employees", tags=["employees"])
+app.include_router(onboarding_router, prefix="/onboarding", tags=["onboarding"])
+app.include_router(onboarding_catalog_router, prefix="/onboarding", tags=["onboarding"])
+app.include_router(onboarding_requirements_router, prefix="/onboarding", tags=["onboarding"])
+app.include_router(onboarding_documents_router, prefix="/onboarding", tags=["onboarding"])
 app.include_router(jobs_router, prefix="/jobs", tags=["jobs"])
 app.include_router(curriculums_router, prefix="/curriculums", tags=["curriculums"])
 app.include_router(roles_router, prefix="/roles", tags=["roles"])

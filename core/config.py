@@ -197,6 +197,13 @@ class Settings(BaseSettings):
         validation_alias="LICENSE_EXPIRY_DIGEST_HOUR_UTC",
         description="UTC hour of the daily expired license digest (default: 13)",
     )
+    ONBOARDING_EXPIRY_ALERT_HOUR_UTC: int = Field(
+        default=13,
+        ge=0,
+        le=23,
+        validation_alias="ONBOARDING_EXPIRY_ALERT_HOUR_UTC",
+        description="UTC hour of the daily onboarding credential expiry alerts (default: 13)",
+    )
     OFFICIAL_HOLIDAYS_AUTOLOAD: bool = Field(
         default=True,
         validation_alias="OFFICIAL_HOLIDAYS_AUTOLOAD",

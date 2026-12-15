@@ -172,7 +172,7 @@ convention = "google"
 
 # Ignore `E402` (import violations) in the following files:
 [tool.ruff.lint.per-file-ignores]
-"alembic/*" = ["INP001", "D100", "D103","D415","PLR0915"]
+"migrations/*" = ["INP001", "D100", "D103","D415","PLR0915"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
